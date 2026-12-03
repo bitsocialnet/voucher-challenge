@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.6](https://github.com/bitsocialnet/voucher-challenge/compare/v0.1.5...v0.1.6) (2026-12-03)
+
+### Bug Fixes
+
+* **challenge:** support pkc-js 0.0.171 in Voucher ([e8d2a41](https://github.com/bitsocialnet/voucher-challenge/commit/e8d2a41daf1b0bddabfbc872227907349cc3e814))
+
 ## [0.1.5](https://github.com/bitsocialnet/voucher-challenge/compare/v0.1.4...v0.1.5) (2026-11-26)
 
 ### Bug Fixes
