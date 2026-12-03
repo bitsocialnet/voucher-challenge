@@ -88,7 +88,7 @@ const getChallenge = async ({
     challengeRequestMessage,
     challengeIndex,
     community
-}: GetChallengeArgsInput): Promise<ChallengeInput | ChallengeResultInput> => {
+}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeInput | ChallengeResultInput> => {
     if (!challengeSettings?.options?.question) throw Error("No option question");
 
     const vouchersString = challengeSettings?.options?.vouchers;
@@ -191,7 +191,7 @@ function ChallengeFileFactory({ challengeSettings }: { challengeSettings: Commun
     const challenge = question;
     const description = challengeSettings?.options?.description || defaultDescription;
 
-    return { getChallenge, optionInputs, type, challenge, description };
+    return { getChallenge: (args) => getChallenge({ ...args, challengeSettings }), optionInputs, type, challenge, description };
 }
 
 export default ChallengeFileFactory;

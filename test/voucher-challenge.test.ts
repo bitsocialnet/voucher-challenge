@@ -1,3 +1,4 @@
+import Logger from "@pkcprotocol/pkc-logger";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { voucherChallenge } from "../src/index.js";
 import type { ChallengeInput, ChallengeResultInput, GetChallengeArgsInput } from "../src/types.js";
@@ -5,6 +6,8 @@ import * as remeda from "remeda";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
+
+const log = Logger({ namespace: "voucher-challenge:test" });
 
 describe("voucher challenge", () => {
     let tempDir: string;
@@ -81,10 +84,10 @@ describe("voucher challenge", () => {
         challengeRequestMessage: ReturnType<typeof createChallengeRequestMessage>,
         challengeIndex = 0
     ): GetChallengeArgsInput => ({
-        challengeSettings: community.settings.challenges[0] as GetChallengeArgsInput["challengeSettings"],
         challengeRequestMessage: challengeRequestMessage as unknown as GetChallengeArgsInput["challengeRequestMessage"],
         challengeIndex,
-        community: community as unknown as GetChallengeArgsInput["community"]
+        community: community as unknown as GetChallengeArgsInput["community"],
+        log
     });
 
     const isChallengeInput = (result: ChallengeInput | ChallengeResultInput): result is ChallengeInput => {
