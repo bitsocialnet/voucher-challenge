@@ -9,6 +9,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { LocalCommunity } from "./types.js";
 
+const defaultQuestion = "What is your voucher code?";
+
 const defaultDescription =
     "Distribute unique voucher codes to specific authors. Each author gets their own voucher code that only works for them.";
 
@@ -16,9 +18,9 @@ const optionInputs = <NonNullable<ChallengeFileInput["optionInputs"]>>[
     {
         option: "question",
         label: "Question",
-        default: "What is your voucher code?",
+        default: defaultQuestion,
         description: "The question to ask for the voucher code.",
-        placeholder: "What is your voucher code?"
+        placeholder: defaultQuestion
     },
     {
         option: "vouchers",
@@ -83,15 +85,12 @@ const saveRedeemedVouchers = async (community: LocalCommunity, redeemedVouchers:
     await fs.promises.writeFile(filePath, JSON.stringify(redeemedVouchers, null, 2));
 };
 
-const getChallenge = async ({
-    challengeSettings,
-    challengeRequestMessage,
-    challengeIndex,
-    community
-}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeInput | ChallengeResultInput> => {
-    if (!challengeSettings?.options?.question) throw Error("No option question");
+// pkc-js does not apply the defaults declared in optionInputs, so an unset question falls back here.
+const getQuestion = (challengeSettings: CommunityChallengeSetting): string => challengeSettings?.options?.question || defaultQuestion;
 
-    const vouchersString = challengeSettings?.options?.vouchers;
+// Throws when the `vouchers` option holds no usable voucher code.
+const parseVouchers = (challengeSettings: CommunityChallengeSetting): string[] => {
+    const vouchersString: unknown = challengeSettings?.options?.vouchers;
     if (!vouchersString || typeof vouchersString !== "string") {
         throw Error("No vouchers configured");
     }
@@ -103,6 +102,17 @@ const getChallenge = async ({
     if (availableVouchers.length === 0) {
         throw Error("No valid vouchers configured");
     }
+    return availableVouchers;
+};
+
+// pkc-js no longer passes `challengeSettings` to the hooks (pkc-js#651), so the factory binds it.
+const getChallenge = async ({
+    challengeSettings,
+    challengeRequestMessage,
+    challengeIndex,
+    community
+}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeInput | ChallengeResultInput> => {
+    const availableVouchers = parseVouchers(challengeSettings);
 
     const redeemedVouchers = await loadRedeemedVouchers(community);
 
@@ -129,7 +139,7 @@ const getChallenge = async ({
 
     if (challengeAnswer === undefined) {
         return {
-            challenge: challengeSettings?.options?.question,
+            challenge: getQuestion(challengeSettings),
             verify: async (_answer: string): Promise<ChallengeResultInput> => {
                 if (!availableVouchers.includes(_answer)) {
                     return {
@@ -187,11 +197,20 @@ const getChallenge = async ({
 };
 
 function ChallengeFileFactory({ challengeSettings }: { challengeSettings: CommunityChallengeSetting }): ChallengeFileInput {
-    const question = challengeSettings?.options?.question;
-    const challenge = question;
+    const challenge = getQuestion(challengeSettings);
     const description = challengeSettings?.options?.description || defaultDescription;
 
-    return { getChallenge: (args) => getChallenge({ ...args, challengeSettings }), optionInputs, type, challenge, description };
+    return {
+        getChallenge: (args) => getChallenge({ ...args, challengeSettings }),
+        // pkc-js only checks that `vouchers` is present; an empty list would otherwise fail every publication.
+        validateChallengeSettings: () => {
+            parseVouchers(challengeSettings);
+        },
+        optionInputs,
+        type,
+        challenge,
+        description
+    };
 }
 
 export default ChallengeFileFactory;
