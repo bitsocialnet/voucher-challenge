@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.7](https://github.com/bitsocialnet/voucher-challenge/compare/v0.1.6...v0.1.7) (2026-12-07)
+
+### Bug Fixes
+
+* **challenge:** validate voucher settings and upgrade pkc-js to 0.0.172 ([#8](https://github.com/bitsocialnet/voucher-challenge/issues/8)) ([13c5f61](https://github.com/bitsocialnet/voucher-challenge/commit/13c5f61090fdcbb02c18b470f0cce800cdedbe14)), closes [#6](https://github.com/bitsocialnet/voucher-challenge/issues/6)
+
 ## [0.1.6](https://github.com/bitsocialnet/voucher-challenge/compare/v0.1.5...v0.1.6) (2026-12-03)
 
 ### Bug Fixes
