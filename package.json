@@ -43,12 +43,12 @@
     "access": "public"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.19.0"
   },
   "devDependencies": {
     "@commitlint/cli": "20.4.3",
     "@commitlint/config-conventional": "20.4.3",
-    "@pkcprotocol/pkc-js": "0.0.171",
+    "@pkcprotocol/pkc-js": "0.0.172",
     "@release-it/conventional-changelog": "10.0.5",
     "@types/node": "25.3.5",
     "commitizen": "4.3.2",
@@ -78,5 +78,8 @@
     "release-it": {
       "undici": "6.29.1"
     }
+  },
+  "peerDependencies": {
+    "@pkcprotocol/pkc-js": ">=0.0.171"
   }
 }

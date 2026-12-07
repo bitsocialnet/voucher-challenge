@@ -8,7 +8,7 @@ Community owners configure a list of voucher codes on their community. When a us
 
 ## Requirements
 
-- Node.js `>=22`
+- Node.js `>=22.19.0`
 - ESM-only environment
 
 ## Install

@@ -1,7 +1,7 @@
 import Logger from "@pkcprotocol/pkc-logger";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { voucherChallenge } from "../src/index.js";
-import type { ChallengeInput, ChallengeResultInput, GetChallengeArgsInput } from "../src/types.js";
+import type { ChallengeInput, ChallengeResultInput, GetChallengeArgsInput, ValidateChallengeSettingsArgsInput } from "../src/types.js";
 import * as remeda from "remeda";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -346,6 +346,96 @@ describe("voucher challenge", () => {
                     expect(verification.error).to.equal("This voucher has already been redeemed by another author.");
                 }
             }
+        });
+    });
+
+    describe("challengeSettings binding (pkc-js#651)", () => {
+        it("uses the challengeSettings given to the factory when the hook args carry none", async () => {
+            const community = createCommunity({ question: "Custom question?", vouchers: "BOUND1" });
+            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+
+            const args = getChallengeArgs(community, createChallengeRequestMessage());
+            expect(args).to.not.have.property("challengeSettings");
+
+            const result = await challengeFile.getChallenge(args);
+            expect(isChallengeInput(result)).to.be.true;
+            if (isChallengeInput(result)) {
+                expect(result.challenge).to.equal("Custom question?");
+                expect((await result.verify!("BOUND1")).success).to.be.true;
+            }
+        });
+
+        it("keeps the settings of the factory call when the community is edited afterwards", async () => {
+            const community = createCommunity({ vouchers: "OLD1" });
+            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const editedCommunity = createCommunity({ vouchers: "NEW1" });
+
+            const result = await challengeFile.getChallenge(
+                getChallengeArgs(editedCommunity, createChallengeRequestMessage({ challengeAnswers: { "0": "OLD1" } }))
+            );
+            expect(result).to.deep.equal({ success: true });
+        });
+    });
+
+    describe("default question", () => {
+        const withoutQuestion = () => {
+            const community = createCommunity();
+            delete community.settings.challenges[0]!.options.question;
+            return community;
+        };
+
+        it("falls back to the default question when the option is unset", async () => {
+            const community = withoutQuestion();
+            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            expect(challengeFile.challenge).to.equal("What is your voucher code?");
+
+            const result = await challengeFile.getChallenge(getChallengeArgs(community, createChallengeRequestMessage()));
+            expect(isChallengeInput(result)).to.be.true;
+            if (isChallengeInput(result)) {
+                expect(result.challenge).to.equal("What is your voucher code?");
+                expect((await result.verify!("VOUCHER1")).success).to.be.true;
+            }
+        });
+
+        it("accepts a pre-answered voucher when the question option is unset", async () => {
+            const community = withoutQuestion();
+            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+
+            const result = await challengeFile.getChallenge(
+                getChallengeArgs(community, createChallengeRequestMessage({ challengeAnswers: { "0": "VOUCHER1" } }))
+            );
+            expect(result).to.deep.equal({ success: true });
+        });
+    });
+
+    describe("validateChallengeSettings", () => {
+        const validate = (vouchers: unknown) => {
+            const community = createCommunity({ vouchers: vouchers as string });
+            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            expect(challengeFile.validateChallengeSettings).to.be.a("function");
+            // pkc-js passes no `challengeSettings` here either; the factory binds it.
+            const args: ValidateChallengeSettingsArgsInput = {
+                community: community as unknown as ValidateChallengeSettingsArgsInput["community"],
+                challengeIndex: 0,
+                log
+            };
+            return challengeFile.validateChallengeSettings!(args);
+        };
+
+        it("accepts a valid voucher list", () => {
+            expect(() => validate("VOUCHER1, VOUCHER2")).to.not.throw();
+        });
+
+        it("rejects an empty voucher list", () => {
+            expect(() => validate("")).to.throw("No vouchers configured");
+        });
+
+        it("rejects a voucher list with only separators and whitespace", () => {
+            expect(() => validate(" , ,, ")).to.throw("No valid vouchers configured");
+        });
+
+        it("rejects a non-string voucher list", () => {
+            expect(() => validate(["VOUCHER1"])).to.throw("No vouchers configured");
         });
     });
 
