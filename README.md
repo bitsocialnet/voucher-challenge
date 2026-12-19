@@ -111,3 +111,7 @@ npm run typecheck
 npm run build
 npm test
 ```
+
+## Development
+
+For development with pkc-js 0.0.194, use Node 22.23.5+ on 22.x or 24.22.3+ on 24.x.
