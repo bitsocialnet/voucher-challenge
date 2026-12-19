@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.1.8](https://github.com/bitsocialnet/voucher-challenge/compare/v0.1.7...v0.1.8) (2026-12-19)
+
 ## [0.1.7](https://github.com/bitsocialnet/voucher-challenge/compare/v0.1.6...v0.1.7) (2026-12-07)
 
 ### Bug Fixes
