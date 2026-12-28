@@ -10,6 +10,12 @@ A voucher redeemed with an older version of this challenge may be bound to a dom
 
 The request logger records first redemptions and conflicts by list index, invalid answers and state failures. Messages omit voucher codes, answers, filesystem paths and publication data.
 
+## Upgrading an existing community
+
+Before changing or removing the community name, back up the challenge data and complete a voucher check with a configured code under the current name. Just opening a challenge or entering an invalid code does not start migration. The first check merges `communities/<current-address>-challenge-data/voucher_redemption_states.json` into the file under the community signer address. For conflicting codes the more recently modified file wins. The old file is removed after saving the merged state. Confirm the signer file exists and the old file is gone before renaming.
+
+If the name has already changed, pause redemptions. The challenge cannot infer which previous names belonged to this signer. Back up both files and verify that the old folder belongs to the same community. If you still control the old name, temporarily restore it on that community and complete the check above. Otherwise reconcile the old bindings with the signer file offline, preserving both sets of codes. Retire any disputed codes and reissue them privately after verifying the holders. Keep the files private because they contain the codes themselves.
+
 ## Requirements
 
 - Node.js `>=22.19.0`

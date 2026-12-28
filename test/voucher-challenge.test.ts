@@ -756,6 +756,11 @@ describe("voucher challenge", () => {
                 expect(JSON.parse(await fs.promises.readFile(stateFilePath(community), "utf8"))).to.deep.equal({ VOUCHER1: "alice.bso" });
                 expect((await verifyAs(challengeFile, community, aliceWithName, "VOUCHER1")).success).to.be.false;
                 expect(community._pkc.resolveAuthorName).not.toHaveBeenCalled();
+
+                // A failed claim must not consume the code. A verified holder can recover it later.
+                community._pkc.resolveAuthorNames = true;
+                expect((await verifyAs(challengeFile, community, aliceWithName, "VOUCHER1")).success).to.be.true;
+                expect(JSON.parse(await fs.promises.readFile(stateFilePath(community), "utf8"))).to.deep.equal({ VOUCHER1: "12D3aliceKey" });
             });
 
             it("accepts the holder when the stored name resolves to their public key", async () => {
