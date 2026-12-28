@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.9](https://github.com/bitsocialnet/voucher-challenge/compare/v0.1.8...v0.1.9) (2026-12-28)
+
+### Bug Fixes
+
+* **voucher:** serialize redemptions, bind verified holders and use scoped logs ([#2](https://github.com/bitsocialnet/voucher-challenge/issues/2)) ([14e4859](https://github.com/bitsocialnet/voucher-challenge/commit/14e485994d390efbe5dac28ef9b50b93123641f3)), closes [#1](https://github.com/bitsocialnet/voucher-challenge/issues/1) [#5](https://github.com/bitsocialnet/voucher-challenge/issues/5)
+
 ## [0.1.8](https://github.com/bitsocialnet/voucher-challenge/compare/v0.1.7...v0.1.8) (2026-12-19)
 
 ## [0.1.7](https://github.com/bitsocialnet/voucher-challenge/compare/v0.1.6...v0.1.7) (2026-12-07)
