@@ -3,7 +3,7 @@
 - Current compatibility target: `@pkcprotocol/pkc-js`
 - This repo is ESM only and will only run in Node.js.
 - Everything in this repo should be fully typed, including tests.
-- Assume this repo will be ran in node v22+
+- Assume this repo will be ran in node v22.19+
 
 Workflow:
 

@@ -10,6 +10,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { LocalCommunity } from "./types.js";
 
+const defaultQuestion = "What is your voucher code?";
+
 const defaultDescription =
     "Distribute unique voucher codes to specific authors. Each author gets their own voucher code that only works for them.";
 
@@ -17,9 +19,9 @@ const optionInputs = <NonNullable<ChallengeFileInput["optionInputs"]>>[
     {
         option: "question",
         label: "Question",
-        default: "What is your voucher code?",
+        default: defaultQuestion,
         description: "The question to ask for the voucher code.",
-        placeholder: "What is your voucher code?"
+        placeholder: defaultQuestion
     },
     {
         option: "vouchers",
@@ -74,7 +76,12 @@ const getModifiedTime = async (filePath: string): Promise<number | undefined> =>
 const readStateFile = async (filePath: string): Promise<Record<string, string> | undefined> => {
     try {
         const data = await fs.promises.readFile(filePath, "utf8");
-        return JSON.parse(data);
+        const parsed: unknown = JSON.parse(data);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+            Object.values(parsed).some((holder) => typeof holder !== "string" || !holder.trim())) {
+            throw Error("Invalid redemption state");
+        }
+        return Object.fromEntries(Object.entries(parsed));
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
         throw error;
@@ -118,10 +125,10 @@ const saveRedeemedVouchers = async (community: LocalCommunity, redeemedVouchers:
     // file. A crash or a full disk mid-write then leaves the previous state in place instead of an unparsable file.
     const tempFilePath = `${filePath}.${randomUUID()}.tmp`;
     try {
-        await fs.promises.writeFile(tempFilePath, JSON.stringify(redeemedVouchers, null, 2));
+        await fs.promises.writeFile(tempFilePath, JSON.stringify(redeemedVouchers, null, 2), { flag: "wx", mode: 0o600 });
         await fs.promises.rename(tempFilePath, filePath);
     } catch (error) {
-        await fs.promises.rm(tempFilePath, { force: true });
+        await fs.promises.rm(tempFilePath, { force: true }).catch(() => undefined);
         throw error;
     }
 };
@@ -150,55 +157,43 @@ const withStateFileLock = async <T>(filePath: string, task: () => Promise<T>): P
 const authorNameResolvesTo = async (community: LocalCommunity, name: string, publicKey: string): Promise<boolean> => {
     if (!name.includes(".") || !community._pkc.resolveAuthorNames) return false;
     try {
-        return (await community._pkc.resolveAuthorName({ address: name })) === publicKey;
+        const { resolvedAuthorName } = await community._pkc.resolveAuthorName({ name, cache: { maxAge: 0 } });
+        return resolvedAuthorName === publicKey;
     } catch {
         return false;
     }
 };
 
-// Binds the voucher to the author's public key unless another author already holds it. Returns false in that case.
-const redeemVoucher = async (
-    community: LocalCommunity,
-    voucher: string,
-    author: { publicKey: string; address: string }
-): Promise<boolean> => {
-    // Binds the voucher unless it is held by someone other than the author and `ownHolder`; returns that holder then.
-    const bindVoucher = (ownHolder?: string): Promise<string | undefined> =>
+type Redemption = "new" | "owned" | "denied";
+
+// Serialize the read, compare and atomic write, including for answers submitted long after issue.
+const redeemVoucher = async (community: LocalCommunity, voucher: string, publicKey: string): Promise<Redemption> => {
+    const bind = (verifiedName?: string): Promise<Redemption | { holder: string }> =>
         withStateFileLock(getVoucherStateFilePath(community), async () => {
-            const redeemedVouchers = await loadRedeemedVouchers(community);
-            const holder = redeemedVouchers[voucher];
-
-            if (holder === author.publicKey) return undefined;
-            if (holder && holder !== ownHolder) return holder;
-
-            redeemedVouchers[voucher] = author.publicKey;
-            await saveRedeemedVouchers(community, redeemedVouchers);
-            return undefined;
+            const state = await loadRedeemedVouchers(community);
+            const holder = Object.hasOwn(state, voucher) ? state[voucher] : undefined;
+            if (holder === publicKey) return "owned";
+            if (holder && holder !== verifiedName) return { holder };
+            await saveRedeemedVouchers(community, { ...state, [voucher]: publicKey });
+            return holder ? "owned" : "new";
         });
 
-    const holder = await bindVoucher();
-    if (holder === undefined) return true;
+    const current = await bind();
+    if (typeof current === "string") return current;
 
-    // Older versions stored author.address, which is the author's domain name when they have one. Such an entry is
-    // rebound to the author the name resolves to, whether or not they still present it. The name is resolved outside
-    // the lock so a slow resolver does not hold up other redemptions, and the entry is rebound only if it still holds
-    // that name.
-    if (await authorNameResolvesTo(community, holder, author.publicKey)) return (await bindVoucher(holder)) === undefined;
-
-    // Without name resolution the node cannot tell who holds the name, so, as older versions did, it accepts an author
-    // who presents the name and leaves the entry bound to it. Rebinding it would let any signer take it over.
-    return !community._pkc.resolveAuthorNames && holder === author.address;
+    // Legacy files used names. Never grant access based on a claimed name alone. Resolve outside
+    // the queue, then compare again while holding the lock so concurrent rebindings are respected.
+    if (!(await authorNameResolvesTo(community, current.holder, publicKey))) return "denied";
+    const rebound = await bind(current.holder);
+    return typeof rebound === "string" ? rebound : "denied";
 };
 
-const getChallenge = async ({
-    challengeSettings,
-    challengeRequestMessage,
-    challengeIndex,
-    community
-}: GetChallengeArgsInput): Promise<ChallengeInput | ChallengeResultInput> => {
-    if (!challengeSettings?.options?.question) throw Error("No option question");
+// pkc-js does not apply the defaults declared in optionInputs, so an unset question falls back here.
+const getQuestion = (challengeSettings: CommunityChallengeSetting): string => challengeSettings?.options?.question || defaultQuestion;
 
-    const vouchersString = challengeSettings?.options?.vouchers;
+// Throws when the `vouchers` option holds no usable voucher code.
+const parseVouchers = (challengeSettings: CommunityChallengeSetting): string[] => {
+    const vouchersString: unknown = challengeSettings?.options?.vouchers;
     if (!vouchersString || typeof vouchersString !== "string") {
         throw Error("No vouchers configured");
     }
@@ -210,6 +205,18 @@ const getChallenge = async ({
     if (availableVouchers.length === 0) {
         throw Error("No valid vouchers configured");
     }
+    return availableVouchers;
+};
+
+// pkc-js no longer passes `challengeSettings` to the hooks (pkc-js#651), so the factory binds it.
+const getChallenge = async ({
+    challengeSettings,
+    challengeRequestMessage,
+    challengeIndex,
+    log,
+    community
+}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeInput | ChallengeResultInput> => {
+    const availableVouchers = parseVouchers(challengeSettings);
 
     const invalidVoucherError = challengeSettings?.options?.invalidVoucherError || "Invalid voucher code.";
     const alreadyRedeemedError =
@@ -232,19 +239,37 @@ const getChallenge = async ({
     }
     // pkc-js sets author.address to the author's domain name when they have one, else to their public key.
     // Vouchers are bound to the public key, which stays the same when the author sets or removes a name.
-    const authorIdentity = { publicKey: author.publicKey || authorAddress, address: authorAddress };
+    const authorKey = author.publicKey || (authorAddress.includes(".") ? undefined : authorAddress);
+    if (!authorKey) {
+        log("Missing author public key");
+        throw Error("No author public key");
+    }
 
     // Checks the answer against the state file as it is at answer time, not when the challenge was requested,
     // because pkc-js can hold a pending challenge for minutes while other authors redeem vouchers.
     const verifyVoucher = async (answer: string): Promise<ChallengeResultInput> => {
-        if (!availableVouchers.includes(answer)) {
+        const index = availableVouchers.indexOf(answer);
+        if (index < 0) {
+            log("Rejected invalid voucher");
             return {
                 success: false,
                 error: invalidVoucherError
             };
         }
 
-        if (!(await redeemVoucher(community, answer, authorIdentity))) {
+        let redemption: Redemption;
+        try {
+            redemption = await redeemVoucher(community, answer, authorKey);
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException | null)?.code;
+            const suffix = typeof code === "string" && /^E[A-Z0-9_]{1,39}$/.test(code) ? ` (${code})` : "";
+            const message = `Voucher state unavailable${suffix}`;
+            log(message);
+            throw Error(message);
+        }
+        if (redemption === "new") log(`Redeemed voucher at index ${index}`);
+        if (redemption === "denied") {
+            log(`Rejected voucher at index ${index} already held by another author`);
             return {
                 success: false,
                 error: alreadyRedeemedError
@@ -260,7 +285,7 @@ const getChallenge = async ({
 
     if (challengeAnswer === undefined) {
         return {
-            challenge: challengeSettings?.options?.question,
+            challenge: getQuestion(challengeSettings),
             verify: verifyVoucher,
             type
         };
@@ -269,12 +294,29 @@ const getChallenge = async ({
     return verifyVoucher(challengeAnswer);
 };
 
-function ChallengeFileFactory({ challengeSettings }: { challengeSettings: CommunityChallengeSetting }): ChallengeFileInput {
-    const question = challengeSettings?.options?.question;
-    const challenge = question;
+function ChallengeFileFactory({ challengeSettings }: {
+    challengeSettings: CommunityChallengeSetting;
+    log: GetChallengeArgsInput["log"];
+}): ChallengeFileInput {
+    const challenge = getQuestion(challengeSettings);
     const description = challengeSettings?.options?.description || defaultDescription;
 
-    return { getChallenge, optionInputs, type, challenge, description };
+    return {
+        getChallenge: (args) => getChallenge({ ...args, challengeSettings }),
+        // pkc-js only checks that `vouchers` is present; an empty list would otherwise fail every publication.
+        validateChallengeSettings: ({ log }) => {
+            try {
+                parseVouchers(challengeSettings);
+            } catch (error) {
+                log("Invalid voucher configuration");
+                throw error;
+            }
+        },
+        optionInputs,
+        type,
+        challenge,
+        description
+    };
 }
 
 export default ChallengeFileFactory;

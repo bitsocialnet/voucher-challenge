@@ -1,10 +1,13 @@
+import Logger, { createLogger } from "@pkcprotocol/pkc-logger";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { voucherChallenge } from "../src/index.js";
-import type { ChallengeInput, ChallengeResultInput, GetChallengeArgsInput } from "../src/types.js";
+import type { ChallengeInput, ChallengeResultInput, GetChallengeArgsInput, ValidateChallengeSettingsArgsInput } from "../src/types.js";
 import * as remeda from "remeda";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
+
+const log = Logger({ namespace: "voucher-challenge:test" });
 
 describe("voucher challenge", () => {
     let tempDir: string;
@@ -21,7 +24,7 @@ describe("voucher challenge", () => {
 
     interface ChallengeRequestOverrides {
         publication?: Record<string, unknown>;
-        challengeAnswers?: string[];
+        challengeAnswers?: Record<string, string>;
         [key: string]: unknown;
     }
 
@@ -85,15 +88,97 @@ describe("voucher challenge", () => {
         challengeRequestMessage: ReturnType<typeof createChallengeRequestMessage>,
         challengeIndex = 0
     ): GetChallengeArgsInput => ({
-        challengeSettings: community.settings.challenges[0] as GetChallengeArgsInput["challengeSettings"],
         challengeRequestMessage: challengeRequestMessage as unknown as GetChallengeArgsInput["challengeRequestMessage"],
         challengeIndex,
-        community: community as unknown as GetChallengeArgsInput["community"]
+        community: community as unknown as GetChallengeArgsInput["community"],
+        log
     });
 
     const isChallengeInput = (result: ChallengeInput | ChallengeResultInput): result is ChallengeInput => {
         return "challenge" in result;
     };
+
+    it("logs only the reason and voucher position for pending and pre-answered requests", async () => {
+        const namespace = "voucher:privacy";
+        const requestLog = createLogger({ namespace, tags: { challengeIndex: "2" } });
+        const community = createCommunity({ vouchers: "VOUCHER1,SECRET", invalidVoucherError: "custom message" });
+        const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+        const request = (publicKey: string, answer?: string) =>
+            challengeFile.getChallenge({
+                ...getChallengeArgs(community, createChallengeRequestMessage({
+                    publication: { author: { address: publicKey, publicKey }, content: "private post" },
+                    challengeAnswers: answer ? { "2": answer } : {}
+                }), 2),
+                log: requestLog
+            });
+        const previous = process.env.DEBUG;
+        Logger.enable(namespace);
+        try {
+            const pending = await request("first-holder");
+            if (!isChallengeInput(pending)) throw Error("Expected a pending challenge");
+            expect((await pending.verify!("SECRET")).success).toBe(true);
+            expect(await request("first-holder", "SECRET")).toEqual({ success: true });
+            expect(await request("second-holder", "SECRET")).toMatchObject({ success: false });
+            expect(await request("first-holder", "guessed-answer")).toMatchObject({ success: false });
+            const entries = requestLog.getLogs().entries;
+            expect(entries.map((entry) => entry.msg)).toEqual([
+                "Redeemed voucher at index 1",
+                "Rejected voucher at index 1 already held by another author",
+                "Rejected invalid voucher"
+            ]);
+            for (const entry of entries) expect(entry.tags).toEqual({ challengeIndex: "2" });
+            const file = path.join(tempDir, "communities", community.signer.address + "-challenge-data", "voucher_redemption_states.json");
+            expect((await fs.promises.stat(file)).mode & 0o777).toBe(0o600);
+        } finally {
+            if (previous) Logger.enable(previous);
+            else Logger.disable();
+        }
+    });
+
+    it("fails closed and redacts unreadable state and invalid settings", async () => {
+        const namespace = "voucher:errors";
+        const requestLog = createLogger({ namespace });
+        const community = createCommunity();
+        const file = path.join(tempDir, "communities", community.signer.address + "-challenge-data", "voucher_redemption_states.json");
+        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        const previous = process.env.DEBUG;
+        Logger.enable(namespace);
+        try {
+            const args = { ...getChallengeArgs(community, createChallengeRequestMessage({ challengeAnswers: { "0": "VOUCHER1" } })), log: requestLog };
+            const challenge = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            for (const raw of ["secret:invalid", "[]", '{"VOUCHER1":null}']) {
+                await fs.promises.writeFile(file, raw);
+                await expect(challenge.getChallenge(args)).rejects.toThrow(/^Voucher state unavailable$/);
+                expect(await fs.promises.readFile(file, "utf8")).toBe(raw);
+            }
+            const invalid = voucherChallenge({ log, challengeSettings: createCommunity({ vouchers: "" }).settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const validation: ValidateChallengeSettingsArgsInput = {
+                community: community as unknown as ValidateChallengeSettingsArgsInput["community"],
+                challengeIndex: 0,
+                log: requestLog
+            };
+            expect(() => invalid.validateChallengeSettings!(validation)).toThrow("No vouchers configured");
+            expect(requestLog.getLogs().entries.map((entry) => entry.msg)).toEqual([
+                "Voucher state unavailable",
+                "Voucher state unavailable",
+                "Voucher state unavailable",
+                "Invalid voucher configuration"
+            ]);
+        } finally {
+            if (previous) Logger.enable(previous);
+            else Logger.disable();
+        }
+    });
+
+    it("rejects a name without a public key before writing a new redemption", async () => {
+        const community = createCommunity();
+        const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+        const message = createChallengeRequestMessage({
+            publication: { author: { address: "alice.bso" } },
+            challengeAnswers: { "0": "VOUCHER1" }
+        });
+        await expect(challengeFile.getChallenge(getChallengeArgs(community, message))).rejects.toThrow("No author public key");
+    });
 
     describe("basic functionality", () => {
         it("voucher challenge factory is a function", () => {
@@ -101,14 +186,14 @@ describe("voucher challenge", () => {
         });
 
         it("creates voucher challenge with default options", () => {
-            const challenge = voucherChallenge({ challengeSettings: {} } as Parameters<typeof voucherChallenge>[0]);
+            const challenge = voucherChallenge({ log, challengeSettings: {} } as Parameters<typeof voucherChallenge>[0]);
             expect(challenge.getChallenge).to.be.a("function");
             expect(challenge.optionInputs).to.be.an("array");
             expect(challenge.type).to.equal("text/plain");
         });
 
         it("has correct option inputs", () => {
-            const challenge = voucherChallenge({ challengeSettings: {} } as Parameters<typeof voucherChallenge>[0]);
+            const challenge = voucherChallenge({ log, challengeSettings: {} } as Parameters<typeof voucherChallenge>[0]);
             const optionNames = challenge.optionInputs!.map((opt) => opt.option);
             expect(optionNames).to.include("question");
             expect(optionNames).to.include("vouchers");
@@ -122,7 +207,7 @@ describe("voucher challenge", () => {
         it("accepts valid voucher codes", async () => {
             const community = createCommunity();
             const challengeRequestMessage = createChallengeRequestMessage();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -136,7 +221,7 @@ describe("voucher challenge", () => {
         it("rejects invalid voucher codes", async () => {
             const community = createCommunity();
             const challengeRequestMessage = createChallengeRequestMessage();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -153,7 +238,7 @@ describe("voucher challenge", () => {
         it("allows same author to reuse their voucher", async () => {
             const community = createCommunity();
             const challengeRequestMessage = createChallengeRequestMessage();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -171,7 +256,7 @@ describe("voucher challenge", () => {
 
         it("rejects voucher already redeemed by different author", async () => {
             const community = createCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             // First author redeems voucher
             const challengeRequestMessage1 = createChallengeRequestMessage({
@@ -206,9 +291,9 @@ describe("voucher challenge", () => {
         it("handles pre-answered challenges correctly", async () => {
             const community = createCommunity();
             const challengeRequestMessage = createChallengeRequestMessage({
-                challengeAnswers: ["VOUCHER1"]
+                challengeAnswers: { "0": "VOUCHER1" }
             });
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -219,9 +304,9 @@ describe("voucher challenge", () => {
         it("rejects pre-answered challenges with invalid voucher", async () => {
             const community = createCommunity();
             const challengeRequestMessage = createChallengeRequestMessage({
-                challengeAnswers: ["INVALID_VOUCHER"]
+                challengeAnswers: { "0": "INVALID_VOUCHER" }
             });
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -240,7 +325,7 @@ describe("voucher challenge", () => {
                 invalidVoucherError: "Custom invalid code message"
             });
             const challengeRequestMessage = createChallengeRequestMessage();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -258,7 +343,7 @@ describe("voucher challenge", () => {
             const community = createCommunity({
                 alreadyRedeemedError: "Custom already used message"
             });
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             // First author redeems voucher
             const challengeRequestMessage1 = createChallengeRequestMessage({
@@ -293,7 +378,7 @@ describe("voucher challenge", () => {
         it("persists voucher redemptions to file", async () => {
             const community = createCommunity();
             const challengeRequestMessage = createChallengeRequestMessage();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -335,7 +420,7 @@ describe("voucher challenge", () => {
             const challengeRequestMessage = createChallengeRequestMessage({
                 publication: { author: { address: "different_author" } }
             });
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -350,11 +435,101 @@ describe("voucher challenge", () => {
         });
     });
 
+    describe("challengeSettings binding (pkc-js#651)", () => {
+        it("uses the challengeSettings given to the factory when the hook args carry none", async () => {
+            const community = createCommunity({ question: "Custom question?", vouchers: "BOUND1" });
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+
+            const args = getChallengeArgs(community, createChallengeRequestMessage());
+            expect(args).to.not.have.property("challengeSettings");
+
+            const result = await challengeFile.getChallenge(args);
+            expect(isChallengeInput(result)).to.be.true;
+            if (isChallengeInput(result)) {
+                expect(result.challenge).to.equal("Custom question?");
+                expect((await result.verify!("BOUND1")).success).to.be.true;
+            }
+        });
+
+        it("keeps the settings of the factory call when the community is edited afterwards", async () => {
+            const community = createCommunity({ vouchers: "OLD1" });
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const editedCommunity = createCommunity({ vouchers: "NEW1" });
+
+            const result = await challengeFile.getChallenge(
+                getChallengeArgs(editedCommunity, createChallengeRequestMessage({ challengeAnswers: { "0": "OLD1" } }))
+            );
+            expect(result).to.deep.equal({ success: true });
+        });
+    });
+
+    describe("default question", () => {
+        const withoutQuestion = () => {
+            const community = createCommunity();
+            delete community.settings.challenges[0]!.options.question;
+            return community;
+        };
+
+        it("falls back to the default question when the option is unset", async () => {
+            const community = withoutQuestion();
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            expect(challengeFile.challenge).to.equal("What is your voucher code?");
+
+            const result = await challengeFile.getChallenge(getChallengeArgs(community, createChallengeRequestMessage()));
+            expect(isChallengeInput(result)).to.be.true;
+            if (isChallengeInput(result)) {
+                expect(result.challenge).to.equal("What is your voucher code?");
+                expect((await result.verify!("VOUCHER1")).success).to.be.true;
+            }
+        });
+
+        it("accepts a pre-answered voucher when the question option is unset", async () => {
+            const community = withoutQuestion();
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+
+            const result = await challengeFile.getChallenge(
+                getChallengeArgs(community, createChallengeRequestMessage({ challengeAnswers: { "0": "VOUCHER1" } }))
+            );
+            expect(result).to.deep.equal({ success: true });
+        });
+    });
+
+    describe("validateChallengeSettings", () => {
+        const validate = (vouchers: unknown) => {
+            const community = createCommunity({ vouchers: vouchers as string });
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            expect(challengeFile.validateChallengeSettings).to.be.a("function");
+            // pkc-js passes no `challengeSettings` here either; the factory binds it.
+            const args: ValidateChallengeSettingsArgsInput = {
+                community: community as unknown as ValidateChallengeSettingsArgsInput["community"],
+                challengeIndex: 0,
+                log
+            };
+            return challengeFile.validateChallengeSettings!(args);
+        };
+
+        it("accepts a valid voucher list", () => {
+            expect(() => validate("VOUCHER1, VOUCHER2")).to.not.throw();
+        });
+
+        it("rejects an empty voucher list", () => {
+            expect(() => validate("")).to.throw("No vouchers configured");
+        });
+
+        it("rejects a voucher list with only separators and whitespace", () => {
+            expect(() => validate(" , ,, ")).to.throw("No valid vouchers configured");
+        });
+
+        it("rejects a non-string voucher list", () => {
+            expect(() => validate(["VOUCHER1"])).to.throw("No vouchers configured");
+        });
+    });
+
     describe("edge cases", () => {
         it("throws error when no vouchers configured", async () => {
             const community = createCommunity({ vouchers: "" });
             const challengeRequestMessage = createChallengeRequestMessage();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             await expect(
                 challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage))
@@ -366,7 +541,7 @@ describe("voucher challenge", () => {
                 vouchers: " VOUCHER1 , VOUCHER2 , VOUCHER3 "
             });
             const challengeRequestMessage = createChallengeRequestMessage();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -382,7 +557,7 @@ describe("voucher challenge", () => {
                 vouchers: "VOUCHER1,,VOUCHER2,"
             });
             const challengeRequestMessage = createChallengeRequestMessage();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const result = await challengeFile.getChallenge(getChallengeArgs(community, challengeRequestMessage));
 
@@ -423,7 +598,7 @@ describe("voucher challenge", () => {
 
         it("rejects a voucher redeemed by another author whose challenge was pending at the same time", async () => {
             const community = createCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             // Both authors request a challenge before either answers
             const challenge1 = await getPendingChallenge(challengeFile, community, "author1");
@@ -443,7 +618,7 @@ describe("voucher challenge", () => {
 
         it("keeps every redemption when pending challenges are answered with different vouchers", async () => {
             const community = createCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const challenge1 = await getPendingChallenge(challengeFile, community, "author1");
             const challenge2 = await getPendingChallenge(challengeFile, community, "author2");
@@ -457,7 +632,7 @@ describe("voucher challenge", () => {
 
         it("accepts a pre-answered voucher for only one of two simultaneous requests", async () => {
             const community = createCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             const results = await Promise.all(
                 ["author1", "author2"].map((authorAddress) =>
@@ -466,7 +641,7 @@ describe("voucher challenge", () => {
                             community,
                             createChallengeRequestMessage({
                                 publication: { author: { address: authorAddress } },
-                                challengeAnswers: ["VOUCHER1"]
+                                challengeAnswers: { "0": "VOUCHER1" }
                             })
                         )
                     )
@@ -507,7 +682,7 @@ describe("voucher challenge", () => {
 
         it("accepts the voucher holder after they set an author name", async () => {
             const community = createCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             expect((await verifyAs(challengeFile, community, aliceWithoutName, "VOUCHER1")).success).to.be.true;
             expect((await verifyAs(challengeFile, community, aliceWithName, "VOUCHER1")).success).to.be.true;
@@ -515,7 +690,7 @@ describe("voucher challenge", () => {
 
         it("accepts the voucher holder after they remove their author name", async () => {
             const community = createCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             expect((await verifyAs(challengeFile, community, aliceWithName, "VOUCHER1")).success).to.be.true;
             expect((await verifyAs(challengeFile, community, aliceWithoutName, "VOUCHER1")).success).to.be.true;
@@ -523,7 +698,7 @@ describe("voucher challenge", () => {
 
         it("rejects another signer that presents the holder's author name", async () => {
             const community = createCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
             const otherSignerWithAliceName: RuntimeAuthor = { name: "alice.bso", address: "alice.bso", publicKey: "12D3otherKey" };
 
             expect((await verifyAs(challengeFile, community, aliceWithName, "VOUCHER1")).success).to.be.true;
@@ -536,7 +711,7 @@ describe("voucher challenge", () => {
 
         describe("voucher stored under an author name by older versions", () => {
             // A community whose node resolves author names, with alice.bso pointing to Alice's key
-            const createResolvingCommunity = (resolveAuthorNames = true, resolveAuthorName = async () => "12D3aliceKey") => {
+            const createResolvingCommunity = (resolveAuthorNames = true, resolveAuthorName = async () => ({ resolvedAuthorName: "12D3aliceKey" })) => {
                 const community = createCommunity();
                 return { ...community, _pkc: { ...community._pkc, resolveAuthorNames, resolveAuthorName: vi.fn(resolveAuthorName) } };
             };
@@ -550,17 +725,17 @@ describe("voucher challenge", () => {
 
             it("rebinds the voucher to the holder's public key when the name they present resolves to it", async () => {
                 const community = createResolvingCommunity();
-                const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+                const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
                 await writeLegacyState(community);
 
                 expect((await verifyAs(challengeFile, community, aliceWithName, "VOUCHER1")).success).to.be.true;
-                expect(community._pkc.resolveAuthorName).toHaveBeenCalledWith({ address: "alice.bso" });
+                expect(community._pkc.resolveAuthorName).toHaveBeenCalledWith({ name: "alice.bso", cache: { maxAge: 0 } });
                 expect(JSON.parse(await fs.promises.readFile(stateFilePath(community), "utf8"))).to.deep.equal({ VOUCHER1: "12D3aliceKey" });
             });
 
             it("rejects another signer that presents the stored name when the name resolves to a different public key", async () => {
                 const community = createResolvingCommunity();
-                const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+                const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
                 await writeLegacyState(community);
 
                 const verification = await verifyAs(challengeFile, community, otherSignerWithAliceName, "VOUCHER1");
@@ -572,31 +747,30 @@ describe("voucher challenge", () => {
                 expect((await verifyAs(challengeFile, community, aliceWithName, "VOUCHER1")).success).to.be.true;
             });
 
-            it("keeps the voucher bound to the name when the node does not resolve author names", async () => {
+            it("refuses to redeem a legacy name when the node does not resolve author names", async () => {
                 const community = createResolvingCommunity(false);
-                const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+                const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
                 await writeLegacyState(community);
 
-                // The node cannot tell who holds the name, so, as older versions did, it accepts any author presenting it
-                expect((await verifyAs(challengeFile, community, otherSignerWithAliceName, "VOUCHER1")).success).to.be.true;
+                expect((await verifyAs(challengeFile, community, otherSignerWithAliceName, "VOUCHER1")).success).to.be.false;
                 expect(JSON.parse(await fs.promises.readFile(stateFilePath(community), "utf8"))).to.deep.equal({ VOUCHER1: "alice.bso" });
-                expect((await verifyAs(challengeFile, community, aliceWithName, "VOUCHER1")).success).to.be.true;
+                expect((await verifyAs(challengeFile, community, aliceWithName, "VOUCHER1")).success).to.be.false;
                 expect(community._pkc.resolveAuthorName).not.toHaveBeenCalled();
             });
 
             it("accepts the holder when the stored name resolves to their public key", async () => {
                 const community = createResolvingCommunity();
-                const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+                const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
                 await writeLegacyState(community);
 
                 expect((await verifyAs(challengeFile, community, aliceWithoutName, "VOUCHER1")).success).to.be.true;
-                expect(community._pkc.resolveAuthorName).toHaveBeenCalledWith({ address: "alice.bso" });
+                expect(community._pkc.resolveAuthorName).toHaveBeenCalledWith({ name: "alice.bso", cache: { maxAge: 0 } });
                 expect(JSON.parse(await fs.promises.readFile(stateFilePath(community), "utf8"))).to.deep.equal({ VOUCHER1: "12D3aliceKey" });
             });
 
             it("rejects another author when the stored name resolves to a different public key", async () => {
                 const community = createResolvingCommunity();
-                const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+                const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
                 await writeLegacyState(community);
                 const bob: RuntimeAuthor = { address: "12D3bobKey", publicKey: "12D3bobKey" };
 
@@ -610,7 +784,7 @@ describe("voucher challenge", () => {
 
             it("does not resolve the stored name when the node does not resolve author names", async () => {
                 const community = createResolvingCommunity(false);
-                const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+                const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
                 await writeLegacyState(community);
 
                 expect((await verifyAs(challengeFile, community, aliceWithoutName, "VOUCHER1")).success).to.be.false;
@@ -619,13 +793,13 @@ describe("voucher challenge", () => {
 
             it("keeps a rebinding made by another author while the name was being resolved", async () => {
                 // alice.bso now points to another key, but the first resolution returns Alice's key from before the move
-                const community = createResolvingCommunity(true, async () => "12D3otherKey");
-                const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+                const community = createResolvingCommunity(true, async () => ({ resolvedAuthorName: "12D3otherKey" }));
+                const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
                 await writeLegacyState(community);
                 community._pkc.resolveAuthorName.mockImplementationOnce(async () => {
                     // Another redemption runs while the name resolves, so the lock is not held during resolution
                     expect((await verifyAs(challengeFile, community, otherSignerWithAliceName, "VOUCHER1")).success).to.be.true;
-                    return "12D3aliceKey";
+                    return { resolvedAuthorName: "12D3aliceKey" };
                 });
 
                 expect((await verifyAs(challengeFile, community, aliceWithoutName, "VOUCHER1")).success).to.be.false;
@@ -636,7 +810,7 @@ describe("voucher challenge", () => {
                 const community = createResolvingCommunity(true, async () => {
                     throw Error("resolver unavailable");
                 });
-                const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+                const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
                 await writeLegacyState(community);
 
                 expect((await verifyAs(challengeFile, community, aliceWithoutName, "VOUCHER1")).success).to.be.false;
@@ -686,7 +860,7 @@ describe("voucher challenge", () => {
 
         it("keeps redemptions after the owner sets a domain name on the community", async () => {
             const community = createKeyAddressedCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             expect((await verifyAs(challengeFile, community, "author1", "VOUCHER1")).success).to.be.true;
 
@@ -707,7 +881,7 @@ describe("voucher challenge", () => {
         it("merges the state an older version saved under the community's domain name", async () => {
             const community = createKeyAddressedCommunity();
             community.address = "my-community.bso";
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             // Older versions keyed the file by community.address: redemptions from before the domain was set,
             // and the file for the domain name, written after it
@@ -731,7 +905,7 @@ describe("voucher challenge", () => {
 
         it("keeps redemptions from a file an older version left under a previous domain name", async () => {
             const community = createKeyAddressedCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             await writeStateFile("old-name.bso", { VOUCHER2: "earlier_author" }, hoursAgo(2));
             await writeStateFile("12D3communityKey", { VOUCHER1: "author1" }, hoursAgo(1));
@@ -750,7 +924,7 @@ describe("voucher challenge", () => {
         ])("keeps the binding from $newerFile when both files hold the same voucher", async ({ domainFileAge, keyFileAge, holder, otherAuthor }) => {
             const community = createKeyAddressedCommunity();
             community.address = "my-community.bso";
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             await writeStateFile("12D3communityKey", { VOUCHER1: "author1" }, hoursAgo(keyFileAge));
             await writeStateFile("my-community.bso", { VOUCHER1: "author2" }, hoursAgo(domainFileAge));
@@ -762,7 +936,7 @@ describe("voucher challenge", () => {
         it("repeats the merge when the file for the domain name could not be removed", async () => {
             const community = createKeyAddressedCommunity();
             community.address = "my-community.bso";
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
 
             await writeStateFile("12D3communityKey", { VOUCHER2: "earlier_author" }, hoursAgo(2));
             await writeStateFile("my-community.bso", { VOUCHER1: "author1" }, hoursAgo(1));
@@ -791,7 +965,7 @@ describe("voucher challenge", () => {
 
         it("keeps earlier redemptions when a save fails part way through", async () => {
             const community = createCommunity();
-            const challengeFile = voucherChallenge({ challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
+            const challengeFile = voucherChallenge({ log, challengeSettings: community.settings.challenges[0] } as Parameters<typeof voucherChallenge>[0]);
             const verifyAs = async (authorAddress: string, voucher: string): Promise<ChallengeResultInput> => {
                 const challengeRequestMessage = createChallengeRequestMessage({
                     publication: { author: { address: authorAddress } }

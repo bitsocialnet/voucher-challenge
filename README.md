@@ -6,11 +6,13 @@ Standalone voucher challenge extracted from `plebbit-js`, packaged with independ
 
 Community owners configure a list of voucher codes on their community. When a user publishes for the first time, they are prompted to enter a voucher code. Once redeemed, the voucher becomes permanently bound to the author's public key (`author.publicKey`), so it keeps working when the author sets or removes a domain name — that author can continue using the same voucher for future publications (posts, replies, votes), but no other author can claim it. This prevents voucher sharing across different users.
 
-A voucher redeemed with an older version of this challenge may be bound to a domain name, because those versions stored `author.address`. When the node resolves author names (`resolveAuthorNames`, on by default), only the author whose public key the name resolves to can use it, whether or not they still publish with the name, and their first use moves it to that key. When the node does not resolve author names, it cannot tell who holds the name, so the voucher stays bound to the name and, as before, works for any author who publishes with that name. Turning `resolveAuthorNames` on moves it to its holder's public key at their next use.
+A voucher redeemed with an older version of this challenge may be bound to a domain name, because those versions stored `author.address`. When the node resolves author names (`resolveAuthorNames`, on by default), only the author whose public key the name resolves to can use it, whether or not they still publish with the name, and their first use moves it to that key. If name resolution is disabled or fails, a name-bound voucher remains reserved and cannot be used until ownership can be verified. Enable resolution and have the owner redeem it again. If the name no longer belongs to them, retire the old code and issue a new one privately after verifying the owner. Never copy a claimed name into a key binding.
+
+The request logger records first redemptions and conflicts by list index, invalid answers and state failures. Messages omit voucher codes, answers, filesystem paths and publication data.
 
 ## Requirements
 
-- Node.js `>=22`
+- Node.js `>=22.19.0`
 - ESM-only environment
 
 ## Install
@@ -113,3 +115,7 @@ npm run typecheck
 npm run build
 npm test
 ```
+
+## Development
+
+For development with pkc-js 0.0.194, use Node 22.23.5+ on 22.x or 24.22.3+ on 24.x.

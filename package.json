@@ -1,6 +1,6 @@
 {
   "name": "@bitsocial/voucher-challenge",
-  "version": "0.1.4",
+  "version": "0.1.8",
   "description": "Standalone voucher challenge for pkc-js",
   "type": "module",
   "main": "./dist/index.js",
@@ -43,12 +43,12 @@
     "access": "public"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.19.0"
   },
   "devDependencies": {
     "@commitlint/cli": "20.4.3",
     "@commitlint/config-conventional": "20.4.3",
-    "@pkcprotocol/pkc-js": "0.0.11",
+    "@pkcprotocol/pkc-js": "0.0.194",
     "@release-it/conventional-changelog": "10.0.5",
     "@types/node": "25.3.5",
     "commitizen": "4.3.2",
@@ -65,19 +65,23 @@
     }
   },
   "overrides": {
+    "cross-spawn@7": "7.1.2",
     "@pkcprotocol/pkc-js": {
-      "@libp2p/gossipsub": "16.0.5",
       "jose": "4.15.9",
-      "probe-image-size": "7.4.0",
+      "probe-image-size": "7.5.0",
       "uuid@8": "11.1.1",
       "uuid@13": "13.0.1"
     },
     "get-uri": {
-      "basic-ftp": "6.2.3"
+      "basic-ftp": "6.2.8"
     },
     "protobufjs": "7.6.6",
     "release-it": {
-      "undici": "6.29.1"
+      "undici": "6.29.1",
+      "semver": "7.8.6"
     }
+  },
+  "peerDependencies": {
+    "@pkcprotocol/pkc-js": ">=0.0.171"
   }
 }
